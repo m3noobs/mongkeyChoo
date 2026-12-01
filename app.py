@@ -1,85 +1,40 @@
-# INTENTIONALLY VULNERABLE training app. Lab use only. No OS shell is exposed.
-import os, sqlite3, secrets, time
+import os, json, time, threading
 from pathlib import Path
-from flask import Flask, request, session, render_template_string
+from flask import Flask, jsonify, render_template_string
 
-app = Flask(__name__)
-app.secret_key = secrets.token_hex(16)
 TEAMS = os.environ["TEAMS"].split(",")
-PATCH_SECONDS = int(os.environ.get("PATCH_SECONDS", "180"))
-KING = Path("/king/king.txt")
-DOCS = Path("/app/docs")
-ADMIN_PW = secrets.token_hex(6)
+TICK = int(os.environ.get("TICK_SECONDS", "10"))
+PTS = int(os.environ.get("POINTS_PER_TICK", "10"))
+KING, STATE = Path("/king/king.txt"), Path("/state/scores.json")
+lock = threading.Lock()
+scores = json.loads(STATE.read_text()) if STATE.exists() else {}
+for t in TEAMS: scores.setdefault(t, 0)
 
-# Lab files (written at startup, container-only)
-(DOCS / "welcome.txt").write_text("Welcome to the Hill. Try /doc?name=welcome.txt\n")
-Path("/app/secret/creds.txt").write_text(f"admin:{ADMIN_PW}\n")
+def current_king():
+    return KING.read_text().strip() if KING.exists() else "nobody"
 
-db = sqlite3.connect(":memory:", check_same_thread=False)
-db.execute("CREATE TABLE users(username TEXT, password TEXT, role TEXT)")
-db.execute("INSERT INTO users VALUES('admin',?,'admin')", (ADMIN_PW,))
-db.execute("INSERT INTO users VALUES('guest','guest','user')")
+def loop():
+    while True:
+        time.sleep(TICK)
+        k = current_king()
+        if k in scores:
+            with lock:
+                scores[k] += PTS
+                STATE.write_text(json.dumps(scores))
 
-patched = {"sqli": 0.0, "traversal": 0.0}   # vuln -> expiry timestamp
-def is_patched(v): return time.time() < patched[v]
+threading.Thread(target=loop, daemon=True).start()
+app = Flask(__name__)
 
-PAGE = """<h2>THE HILL</h2><p>King: <b>{{king}}</b></p>
-<ul><li><a href="/doc?name=welcome.txt">Docs</a></li><li><a href="/login">Login</a></li></ul>{{body|safe}}"""
-
-def king(): return KING.read_text().strip() if KING.exists() else "nobody"
+@app.get("/api")
+def api():
+    return jsonify(king=current_king(), scores=scores)
 
 @app.get("/")
-def index(): return render_template_string(PAGE, king=king(), body="")
-
-@app.get("/doc")
-def doc():
-    name = request.args.get("name", "welcome.txt")
-    if is_patched("traversal"):
-        p = (DOCS / name).resolve()
-        if not str(p).startswith(str(DOCS)): return "blocked by the king's patch", 403
-    else:
-        p = DOCS / name                      # VULN: path traversal
-    try: return "<pre>" + p.read_text() + "</pre>"
-    except Exception: return "not found", 404
-
-@app.route("/login", methods=["GET", "POST"])
-def login():
-    if request.method == "GET":
-        return render_template_string(PAGE, king=king(), body='<form method=post>user <input name=u> pass <input name=p type=password> <button>Login</button></form>')
-    u, p = request.form.get("u", ""), request.form.get("p", "")
-    try:
-        if is_patched("sqli"):
-            row = db.execute("SELECT username,role FROM users WHERE username=? AND password=?", (u, p)).fetchone()
-        else:                                # VULN: SQL injection
-            row = db.execute(f"SELECT username,role FROM users WHERE username='{u}' AND password='{p}'").fetchone()
-    except sqlite3.Error:
-        return "db error", 500
-    if not row: return "invalid login", 401
-    session["user"], session["role"] = row
-    return "<meta http-equiv=refresh content='0;url=/admin'>"
-
-def admin_only(): return session.get("role") == "admin"
-
-@app.get("/admin")
-def admin():
-    if not admin_only(): return "forbidden", 403
-    opts = "".join(f"<option>{t}</option>" for t in TEAMS)
-    body = (f'<form method=post action=/admin/claim>Claim as <select name=team>{opts}</select> <button>Become King</button></form>'
-            '<form method=post action=/admin/patch><select name=vuln><option>sqli</option><option>traversal</option></select> <button>Patch (temporary)</button></form>')
-    return render_template_string(PAGE, king=king(), body=body)
-
-@app.post("/admin/claim")
-def claim():
-    if not admin_only(): return "forbidden", 403
-    team = request.form.get("team", "")
-    if team not in TEAMS: return "unknown team", 400
-    KING.write_text(team + "\n")
-    return f"{team} is now King. <a href=/>back</a>"
-
-@app.post("/admin/patch")
-def patch():
-    if not admin_only(): return "forbidden", 403
-    v = request.form.get("vuln")
-    if v not in patched: return "bad vuln", 400
-    patched[v] = time.time() + PATCH_SECONDS
-    return f"{v} patched for {PATCH_SECONDS}s. <a href=/admin>back</a>"
+def index():
+    k = current_king()
+    rows = sorted(scores.items(), key=lambda x: -x[1])
+    return render_template_string("""<meta http-equiv=refresh content=5>
+<body style="font-family:monospace;background:#111;color:#0f0;padding:2em">
+<h1>ROOT ACCESS: KOTH</h1><h2>Current King: {{k}}</h2>
+<table cellpadding=6>{% for t,s in rows %}<tr><td>{{loop.index}}</td><td>{{'👑 ' if t==k}}{{t}}</td><td>{{s}}</td></tr>{% endfor %}</table>
+<p>{{pts}} pts every {{tick}}s while you hold the hill.</p></body>""", k=k, rows=rows, pts=PTS, tick=TICK)
