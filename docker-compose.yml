@@ -1,0 +1,46 @@
+services:
+  hill:
+    build: ./hill
+    container_name: koth-hill
+    restart: unless-stopped
+    environment:
+      TEAMS: ${TEAMS}
+      PATCH_SECONDS: ${PATCH_SECONDS}
+    ports:
+      - "${BIND_IP}:8080:5000"
+    volumes:
+      - king:/king
+    networks: [lab]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 100
+    mem_limit: 256m
+
+  scoreboard:
+    build: ./scoreboard
+    container_name: koth-scoreboard
+    restart: unless-stopped
+    environment:
+      TEAMS: ${TEAMS}
+      TICK_SECONDS: ${TICK_SECONDS}
+      POINTS_PER_TICK: ${POINTS_PER_TICK}
+    ports:
+      - "${BIND_IP}:8090:5001"
+    volumes:
+      - king:/king:ro
+      - state:/state
+    networks: [lab]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 100
+    mem_limit: 256m
+
+networks:
+  lab:
+    driver: bridge
+
+volumes:
+  king:
+  state:
